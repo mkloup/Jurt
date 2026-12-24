@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Отчёт за смену</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-secondary-bg-color, #f1f1f4); --card: var(--tg-theme-bg-color, #fff);
+    --text: var(--tg-theme-text-color, #111); --hint: var(--tg-theme-hint-color, #707579);
+    --accent: var(--tg-theme-button-color, #2a7fd0); --on-accent: var(--tg-theme-button-text-color, #fff);
+    --danger: var(--tg-theme-destructive-text-color, #c93030);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 12px 12px 32px; background: var(--bg); color: var(--text); font: 16px/1.4 system-ui, sans-serif; }
+  h1 { font-size: 20px; margin: 4px 4px 12px; }
+  section { background: var(--card); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+  h2 { font-size: 16px; margin: 0 0 8px; }
+  .line { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; }
+  .line span:first-child, small { color: var(--hint); }
+  .line b { font-variant-numeric: tabular-nums; }
+  .money { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; }
+  .money small { display: block; }
+  .money input { width: 130px; flex: none; text-align: right; }
+  input { font: inherit; color: inherit; background: var(--bg); border: 1px solid transparent; border-radius: 8px; padding: 9px 10px; min-width: 0; width: 100%; }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  input.bad { border-color: var(--danger); }
+  .row { display: grid; grid-template-columns: 1fr 110px 40px; gap: 6px; margin-bottom: 6px; }
+  .row.staff { grid-template-columns: 1fr 1fr 40px; }
+  .row.staff .name { grid-column: 1 / 3; grid-row: 1; }
+  .row.staff .del { grid-column: 3; grid-row: 1; }
+  .row.staff input:not(.name) { grid-row: 2; }
+  .row.lunch { grid-template-columns: 2fr 3fr 40px; }
+  button { font: inherit; border: 0; border-radius: 8px; cursor: pointer; min-height: 42px; }
+  .del { background: none; color: var(--danger); font-size: 20px; }
+  .add { background: none; color: var(--accent); padding: 0 4px; }
+  #send { width: 100%; background: var(--accent); color: var(--on-accent); font-weight: 600; min-height: 50px; border-radius: 12px; }
+  #error { color: var(--danger); margin: 0 4px 12px; }
+</style>
+</head>
+<body>
+<h1 id="title">Отчёт за смену</h1>
+<form id="form" novalidate autocomplete="off">
+  <section><h2>👥 На смене</h2><div data-list="staff"></div></section>
+  <section><h2>💰 Продажи</h2><div id="sales"></div></section>
+  <section><h2>💳 Оплата</h2><div id="pay"></div></section>
+  <section><h2>💸 Расход наличных</h2><div data-list="expense"></div></section>
+  <section><h2>💵 Инкассация и касса</h2><div id="till"></div></section>
+  <section><h2>📦 Товары — общий оборот</h2><div data-list="goods"></div></section>
+  <section><h2>🗑️ Списание</h2><div data-list="writeoff"></div></section>
+  <section><h2>🍽️ Обеды сотрудников</h2><div data-list="lunch"></div></section>
+  <p id="error" role="alert" hidden></p>
+  <button id="send">Отправить</button>
+</form>
+<script>
+"use strict";
+const tg = window.Telegram && window.Telegram.WebApp;
+const $ = (id) => document.getElementById(id);
+
+// Данные приходят от бота в части адреса после «#»: браузер не отправляет её на сайт.
+function readState() {
+  const match = location.hash.match(/[#&?]d=([\w-]+)/);
+  if (!match) return null;
+  try {
+    const raw = atob(match[1].replace(/-/g, "+").replace(/_/g, "/"));
+    return JSON.parse(new TextDecoder().decode(Uint8Array.from(raw, (c) => c.charCodeAt(0))));
+  } catch { return null; }
+}
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+const LISTS = { // подсказки для полей строки
+  staff: ["Имя"], expense: ["Молоко 27л", "Сумма"], goods: ["Поставщик", "Сумма"],
+  writeoff: ["Киш", "Кол-во"], lunch: ["Имя", "Что ел(а)"],
+};
+const AMOUNT = /^\d+([.,]\d{1,2})?$/;
+const clean = (input) => input.value.replace(/\s/g, "");
+const number = (text) => Number(text.replace(",", "."));
+
+function show(box, title, value) {
+  const out = el("b", { textContent: value ?? "—" });
+  $(box).append(el("div", { className: "line" }, el("span", { textContent: title }), out));
+  return out;
+}
+
+const money = {};
+function ask(box, key, title, program, value) {
+  const label = el("span", { textContent: title });
+  if (program !== undefined) label.append(el("small", { textContent: `по программе: ${program ?? "—"}` }));
+  money[key] = el("input", { inputMode: "decimal", placeholder: program !== undefined ? "по факту" : "0", value: value ?? "" });
+  $(box).append(el("label", { className: "money" }, label, money[key]));
+}
+
+function addRow(key, values = []) {
+  const box = document.querySelector(`[data-list="${key}"]`);
+  const row = el("div", { className: `row ${key}` });
+  const inputs = LISTS[key].map((hint, i) => el("input", { placeholder: hint, ariaLabel: hint, value: values[i] ?? "", maxLength: 200 }));
+  inputs[0].classList.add("name");
+  if (key === "staff") {
+    ["Начало", "Конец"].forEach((hint, i) => inputs.push(el("input", { type: "time", ariaLabel: hint, value: values[i + 1] ?? "" })));
+  }
+  if (key === "expense" || key === "goods") inputs[1].inputMode = "decimal";
+  const del = el("button", { type: "button", className: "del", textContent: "✕", ariaLabel: "Удалить строку" });
+  del.onclick = () => row.remove();
+  row.append(...inputs, del);
+  box.insertBefore(row, box.lastElementChild);
+  return inputs[0];
+}
+
+function readRows(key) {
+  const rows = [...document.querySelectorAll(`[data-list="${key}"] .row`)];
+  return rows.map((row) => [...row.querySelectorAll("input")]).filter((r) => r.some((i) => i.value.trim()));
+}
+
+function fail(text, input) {
+  $("error").textContent = text;
+  $("error").hidden = false;
+  if (input) { input.classList.add("bad"); input.focus(); }
+}
+
+const state = readState();
+if (!state) {
+  $("form").hidden = true;
+  $("title").textContent = "Откройте форму кнопкой «Заполнить отчёт» в чате с ботом";
+} else {
+  const p = state.p, m = state.m;
+  $("title").textContent = `Отчёт за ${state.d || "смену"}`;
+  show("sales", "Продажи", p.net); show("sales", "Транзакции", p.orders); show("sales", "Средний чек", p.average);
+  show("sales", "Скидки", p.discounts); show("sales", "Бонусы", p.bonuses);
+  ask("pay", "kaspi", "Каспи", p.account ?? null, m.kaspi);
+  ask("pay", "halyk", "Халык", p.halyk ?? null, m.halyk);
+  show("pay", "Картой", p.cards?.split(".")[0]); show("pay", "Наличные", p.cash);
+  show("pay", "Безналичные по программе", p.cashless);
+  const fact = show("pay", "Безналичные по факту", null);
+  show("till", "Наличные на начало дня", p.shift_start);
+  ask("till", "collection", "Инкассация", undefined, m.collection);
+  ask("till", "cash_left", "Наличные на конец дня", p.shift_end ?? null, m.cash_left);
+
+  const recount = () => {
+    const parts = [clean(money.kaspi), clean(money.halyk), p.cards ?? ""];
+    fact.textContent = parts.every((x) => AMOUNT.test(x))
+      ? Math.trunc(parts.reduce((sum, x) => sum + Math.round(number(x) * 100), 0) / 100) : "—";
+  };
+  recount();
+
+  for (const key of Object.keys(LISTS)) {
+    const box = document.querySelector(`[data-list="${key}"]`);
+    const add = el("button", { type: "button", className: "add", textContent: "+ Добавить" });
+    add.onclick = () => addRow(key).focus();
+    box.append(add);
+    for (const values of state.l[key] || []) addRow(key, values);
+  }
+
+  $("form").oninput = (event) => { event.target.classList.remove("bad"); $("error").hidden = true; recount(); };
+  $("form").onsubmit = (event) => {
+    event.preventDefault();
+    const result = { i: state.i, m: {}, l: {} };
+    for (const [key, input] of Object.entries(money)) {
+      const value = clean(input);
+      if (value && !AMOUNT.test(value)) return fail("Введите сумму цифрами, например 11335", input);
+      if (value) result.m[key] = value;
+    }
+    for (const key of Object.keys(LISTS)) {
+      result.l[key] = [];
+      for (const inputs of readRows(key)) {
+        // Имя на смене можно не писать, остальные поля строки обязательны.
+        const empty = inputs.find((input, i) => !input.value.trim() && !(key === "staff" && i === 0));
+        if (empty) return fail("Заполните строку до конца или удалите её", empty);
+        result.l[key].push(inputs.map((input) => input.value.trim()));
+      }
+    }
+    const data = JSON.stringify(result);
+    if (new TextEncoder().encode(data).length > 4096) return fail("Слишком много текста для одной отправки. Сократите описания.");
+    tg.sendData(data);
+  };
+  if (tg) { tg.ready(); tg.expand(); }
+}
+</script>
+</body>
+</html>
